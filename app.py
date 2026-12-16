@@ -806,6 +806,13 @@ def RequestToken():
 def HashToken(token):
 	return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
+def SentByPlayer(username):
+	auth = db.session.get(AuthToken, HashToken(RequestToken()))
+	return auth is not None and auth.username == username
+
+def NewLeaderLevel(player, level):
+	return int(level) if SentByPlayer(player.username) else max(int(level), player.leader_level or 0)
+
 @app.before_request
 def CheckPlayerToken():
 	#browsers ask permission with a token-less OPTIONS first, which Flask answers without running the route
@@ -996,7 +1003,7 @@ def MultiplayerNewPlayer():
 	db_user.landscapes = clientData["landscapes"]
 	db_user.helper_creature = clientData["helper_creature"]
 	db_user.leader = clientData["leader"]
-	db_user.leader_level = clientData["leader_level"]
+	db_user.leader_level = NewLeaderLevel(db_user, clientData["leader_level"])
 	db_user.allyboxspace = clientData["allyboxspace"]
 	db_user.level = clientData["level"]
 	db.session.commit()
@@ -1034,12 +1041,14 @@ def MultiplayerUpdateDeckName():
 	#if this is a fresh account and user is attempting to set leader level to a high number, ban user
 	if db_user.leader_level is None and int(clientData["leader_level"]) > 5:
 		DiscordWebhookMessage(f"{clientData['player_id']} attempted to set leader level to a {clientData['leader_level']} on a fresh account! IP: " + IPFromRequest(request))
-		SystemBan(clientData["player_id"])
+		if SentByPlayer(clientData["player_id"]):
+			SystemBan(clientData["player_id"])
 	elif db_user.leader_level is not None and int(clientData["leader_level"]) > int(db_user.leader_level) + 10: #Make sure leader level is incremented by more than 10, if not, ban user
 		DiscordWebhookMessage(f"{clientData['player_id']} attempted to set leader level to {clientData['leader_level']} when it was set to {db_user.leader_level}! IP: " + IPFromRequest(request))
-		SystemBan(clientData["player_id"])
+		if SentByPlayer(clientData["player_id"]):
+			SystemBan(clientData["player_id"])
  
-	db_user.leader_level = clientData["leader_level"]
+	db_user.leader_level = NewLeaderLevel(db_user, clientData["leader_level"])
 	db_user.allyboxspace = clientData["allyboxspace"]
  
 	db.session.commit()
@@ -1559,9 +1568,7 @@ def AnalyticsUpsight():
 	db.session.add(newAnalytics)
 	db.session.commit()
  
-	#only the player's own token can get them banned, anyone can send an id
-	auth = db.session.get(AuthToken, HashToken(RequestToken()))
-	if headers.get("Event-Action") == "detector" and auth is not None and auth.username == headers.get("Player-Id"):
+	if headers.get("Event-Action") == "detector" and SentByPlayer(headers.get("Player-Id")):
 		DiscordWebhookMessage(f"{headers.get('Player-Id')} triggered ACTk Anti-Cheat. Data: {message}")
 		SystemBan(headers.get("Player-Id"))
  
