@@ -12,6 +12,7 @@ import secrets
 import string
 import subprocess
 import schedule
+import sqlite3
 import threading
 import time
 from flask import Flask, Request, render_template, make_response, jsonify, request, redirect, abort, send_from_directory
@@ -19,11 +20,14 @@ from flask_login import LoginManager, UserMixin, login_user, login_required, log
 from flask_bcrypt import Bcrypt
 import os
 import argparse
+from contextlib import closing
 from urllib.parse import parse_qs, unquote
 from datetime import datetime, timezone
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import func
+from werkzeug.middleware.proxy_fix import ProxyFix
 import discord_webhook
 
 parser = argparse.ArgumentParser()
@@ -34,13 +38,17 @@ args, _ = parser.parse_known_args()
 
 app = Flask(__name__)
 
-#check if flaskkey exists
-if not os.path.exists("flaskkey"):
-	print("Creating new Flask secret key")
-	#create a new key
-	with open("flaskkey", "w") as f:
-		f.write(''.join(random.choice(string.ascii_letters + string.digits) for i in range(50)))
-app.secret_key = open("flaskkey", "r").read()
+TRUSTED_PROXIES = int(os.environ.get("TRUSTED_PROXIES", 1))
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUSTED_PROXIES, x_proto=TRUSTED_PROXIES)
+
+app.config.update(
+	SESSION_COOKIE_NAME="admin_session",
+	SESSION_COOKIE_SAMESITE="Strict",
+	SESSION_COOKIE_SECURE=not args.debug,
+	REMEMBER_COOKIE_NAME="admin_remember",
+	REMEMBER_COOKIE_SAMESITE="Strict",
+	REMEMBER_COOKIE_SECURE=not args.debug,
+)
 
 bcrypt = Bcrypt(app)
 
@@ -56,21 +64,19 @@ db.init_app(app)
 
 badcharaters = ['/', '\\', ':', '*', '?', '"', '<', '>', '|', ";", "%", "^", "&", "(", ")", "{", "}", "[", "]", ".", ",", "'", "`", "!", "$", "#", "@", "+", "="]
 
-maintenance = False
+MAINTENANCE_FILE = "data/persist/maintenance"
 
 @app.route("/static/version.txt")
 def PersistVersion():
 	with open("data/persist/version.txt", "r") as f:
 		pc_version = f.read()
-	with open("data/persist/android_version.txt", "r") as f:
-		android_version = f.read()
   
 	data = {
-		"maintenance_mode": "yes" if maintenance else "no",
+		"maintenance_mode": "yes" if os.path.exists(MAINTENANCE_FILE) else "no",
 		"message": "Card Wars Kingdom is currently undergoing maintenance.\n\nPlease try again later.",
 		"icon": "",
 		"clickable": "yes",
-		"android_version": android_version,
+		"android_version": pc_version,
 		"version": pc_version,
 		"android_url": "https://github.com/shishkabob27/CardWarsKingdom/releases",
 		"pc_url": "https://github.com/shishkabob27/CardWarsKingdom/releases",
@@ -116,6 +122,30 @@ class Admin(UserMixin, db.Model):
 def load_user(user_id):
 	return Admin.query.get(user_id)
  
+LOGIN_ATTEMPTS = 10
+LOGIN_WINDOW = 15 * 60
+
+class LoginAttempt(db.Model):
+	id = db.Column(db.Integer, primary_key=True)
+	ip = db.Column(db.String(80), nullable=False, index=True)
+	time = db.Column(db.Integer, nullable=False)
+
+def TooManyLogins(ip):
+	now = int(time.time())
+	LoginAttempt.query.filter(LoginAttempt.time < now - LOGIN_WINDOW).delete()
+	blocked = LoginAttempt.query.filter_by(ip=ip).count() >= LOGIN_ATTEMPTS
+	if not blocked:
+		db.session.add(LoginAttempt(ip=ip, time=now))
+	db.session.commit()
+	return blocked
+
+#The pages admin_base.html only shows to rank 0
+@app.before_request
+def CheckAdminRank():
+	if request.path.startswith(("/admin/versions", "/admin/server", "/admin/maintenance", "/admin/createadmin")):
+		if not isAdmin(current_user) or current_user.rank != 0:
+			abort(404)
+
 @app.route("/admin", methods=['GET', 'POST'])
 def AdminPage():
     
@@ -126,7 +156,10 @@ def AdminPage():
 		db.session.add(newAdmin)
 		db.session.commit()
 		Log("server", "Created admin account")
+
+		print("--------------------------------")
 		print(f"Admin account created! Username: admin, Password: {randompassword}")
+		print("--------------------------------")
     
 	if request.method == 'GET':
 		if current_user.is_authenticated:
@@ -136,6 +169,9 @@ def AdminPage():
 		else:
 			return render_template('admin_login.html')
 	if request.method == 'POST':
+		ip = IPFromRequest(request)
+		if TooManyLogins(ip):
+			return make_response("Too many attempts, try again later!", 429)
 		username = request.form['username']
 		password = request.form['password']
 		username = re.sub(r'[^a-zA-Z0-9]', '', username)
@@ -144,6 +180,8 @@ def AdminPage():
 			return make_response("Invalid Username or Password!", 400)
 		if not bcrypt.check_password_hash(db_user.password, password):
 			return make_response("Invalid Password or Username!", 400)
+		LoginAttempt.query.filter_by(ip=ip).delete()
+		db.session.commit()
 		login_user(db_user, remember=True)
 		return redirect("/admin")
 
@@ -558,7 +596,7 @@ def AdminMaintenance():
 	if not isAdmin(current_user):
 		return abort(404)
 
-	return render_template('admin_maintenance.html', maintenance=maintenance)
+	return render_template('admin_maintenance.html', maintenance=os.path.exists(MAINTENANCE_FILE))
 
 @login_required
 @app.route("/admin/maintenance/<action>")
@@ -566,12 +604,11 @@ def AdminMaintenanceAction(action):
 	if not isAdmin(current_user):
 		return abort(404)
 
-	global maintenance
 	if action == "enable":
-		maintenance = True
-	elif action == "disable":
-		maintenance = False
-	Log("admin", current_user.username + " updated maintenance mode to " + ("on" if maintenance else "off"))
+		open(MAINTENANCE_FILE, "w").close()
+	elif action == "disable" and os.path.exists(MAINTENANCE_FILE):
+		os.remove(MAINTENANCE_FILE)
+	Log("admin", current_user.username + " updated maintenance mode to " + ("on" if os.path.exists(MAINTENANCE_FILE) else "off"))
 	return redirect("/admin/maintenance")
 
 @app.route("/admin/logout")
@@ -585,7 +622,8 @@ def Backup():
 	os.makedirs("backup/" + now, exist_ok=True)
  
 	#copy database
-	shutil.copy("instance/cardwarskingdom.db", f"backup/{now}/cardwarskingdom.db")
+	with closing(sqlite3.connect("instance/cardwarskingdom.db")) as source, closing(sqlite3.connect(f"backup/{now}/cardwarskingdom.db")) as copy:
+		source.backup(copy)
  
 	#copy persist folder
 	shutil.copytree("data/persist", f"backup/{now}/persist")
@@ -711,10 +749,7 @@ def PlayerLog(ip:str,player:str, message:str):
 	db.session.commit()
  
 def IPFromRequest(request:Request):
-	ip = request.remote_addr
-	if request.headers.getlist("X-Forwarded-For"):
-		ip = request.headers.getlist("X-Forwarded-For")[0]
-	return ip
+	return request.remote_addr
 
 class Player(db.Model):
 	username = db.Column(db.String(80), primary_key=True, unique=True, nullable=False)
@@ -922,7 +957,7 @@ def AccountRedeem():
 @app.route("/persist/getcc/")
 def GetCountryCode():
 	data = {
-		"ip": request.headers.get("X-Forwarded-For", request.remote_addr),
+		"ip": IPFromRequest(request),
 		"country_code": "US"
 	}
 	return jsonify(data)
@@ -1502,8 +1537,10 @@ def AnalyticsUpsight():
 	db.session.add(newAnalytics)
 	db.session.commit()
  
-	if headers.get("Event-Action") == "detector":
-		DiscordWebhookMessage(headers.get("Player-Id") + " triggered ACTk Anti-Cheat. Data:" + message)
+	#only the player's own token can get them banned, anyone can send an id
+	auth = db.session.get(AuthToken, HashToken(RequestToken()))
+	if headers.get("Event-Action") == "detector" and auth is not None and auth.username == headers.get("Player-Id"):
+		DiscordWebhookMessage(f"{headers.get('Player-Id')} triggered ACTk Anti-Cheat. Data: {message}")
 		SystemBan(headers.get("Player-Id"))
  
 	return make_response("OK", 200)
@@ -1512,7 +1549,8 @@ def AnalyticsUpsight():
 def AnalyticsPVPMatch():
 	headers = request.headers
 
-	if headers.get("Player-Id") is None:
+	#both end up in the file name below
+	if headers.get("Player-Id") is None or InvalidUsername(headers.get("Player-Id")) or InvalidUsername(headers.get("Match-Id", "unknown")):
 		return make_response("Bad request!", 400)
 
 	message = request.get_data().decode('utf-8')
@@ -1521,6 +1559,9 @@ def AnalyticsPVPMatch():
  
 	#write to file
 	os.makedirs("data/persist/pvpmatches", exist_ok=True)
+
+	if len(message) > 20 * 1024 * 1024:
+		return make_response("Data too large!", 400)
  
 	with open("data/persist/pvpmatches/" + headers.get("Player-Id", "unknown") +"_"+ headers.get("Match-Id", "unknown") + ".json", "w") as outfile:
 		message = json.loads(message)
@@ -1626,9 +1667,29 @@ def GetPlayerWins(player_id):
 			wins += 1
 	return wins
 
+BACKUP_INTERVAL = 4 * 60 * 60
+
+class ScheduledBackup(db.Model):
+	period = db.Column(db.Integer, primary_key=True)
+
+#Every worker tries this, the primary key lets one of them through per 4 hours
+def BackupIfDue():
+	try:
+		with app.app_context():
+			period = int(time.time()) // BACKUP_INTERVAL
+			if db.session.get(ScheduledBackup, period) is not None:
+				return
+			db.session.add(ScheduledBackup(period=period))
+			try:
+				db.session.commit()
+			except IntegrityError:
+				return
+			Backup()
+	except Exception as e:
+		Log("server", "Scheduled backup failed: " + str(e))
+
 def run_scheduler():
-    # Run backup every 4 hours
-    schedule.every(4).hours.do(Backup)
+    schedule.every(1).minutes.do(BackupIfDue)
     
     while True:
         schedule.run_pending()
@@ -1642,21 +1703,30 @@ def Log(category, message):
 		log = f"{time} - [{category.upper()}] - {message} \n"
 		f.write(log)
 
-if __name__ == '__main__':
-	Log("server", "Starting server...")
- 
-	#create version.txt and android_version.txt if they don't exist
-	if not os.path.exists("data/persist/version.txt"):
-		with open("data/persist/version.txt", "w") as f:
-			f.write("1.0.0")
-	if not os.path.exists("data/persist/android_version.txt"):
-		with open("data/persist/android_version.txt", "w") as f:
-			f.write("1.0.0")
-	
-	app.run(debug=args.debug, port=args.port)
+Log("server", "Starting server...")
 
-with app.app_context():
-	db.create_all()
+with app.app_context(), db.engine.begin() as connection:
+	connection.exec_driver_sql("BEGIN IMMEDIATE")
 
-scheduler_thread = threading.Thread(target=run_scheduler)
+	#create version.txt if it doesn't exist
+	version_file = "data/persist/version.txt"
+	if not os.path.exists(version_file):
+		with open(version_file, "w") as f:
+			f.write("1.0.0")
+
+	#check if flaskkey exists
+	if not os.path.exists("flaskkey"):
+		print("Creating new Flask secret key")
+		#create a new key
+		with open("flaskkey", "w") as f:
+			f.write(''.join(random.choice(string.ascii_letters + string.digits) for i in range(50)))
+	with open("flaskkey", "r") as f:
+		app.secret_key = f.read()
+
+	db.metadata.create_all(connection)
+
+scheduler_thread = threading.Thread(target=run_scheduler, daemon=True)
 scheduler_thread.start()
+
+if __name__ == '__main__':
+	app.run(debug=args.debug, port=args.port)
