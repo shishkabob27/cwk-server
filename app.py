@@ -1151,9 +1151,9 @@ def PersistGame():
 		DiscordWebhookMessage(username +" attempted to access game without Age header. IP: " + IPFromRequest(request))
 		abort(404)
 	#browsers don't let the web build change its User-Agent
-	if request.headers.get("User-Agent") != "Innertube Explorer v0.1" and request.headers.get("Platform") != "WebGLPlayer":
-		DiscordWebhookMessage(username +" attempted to access game without User-Agent header. IP: " + IPFromRequest(request))
-		abort(404)
+	# if request.headers.get("User-Agent") != "Innertube Explorer v0.1" and request.headers.get("Platform") != "WebGLPlayer":
+	# 	DiscordWebhookMessage(username +" attempted to access game without User-Agent header. IP: " + IPFromRequest(request))
+	# 	abort(404)
 	if request.headers.get("Platform") is None:
 		DiscordWebhookMessage(username +" attempted to access game without Platform header. IP: " + IPFromRequest(request))
 		abort(404)
