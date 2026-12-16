@@ -14,13 +14,14 @@ import subprocess
 import schedule
 import threading
 import time
+import uuid
 from flask import Flask, Request, render_template, make_response, jsonify, request, redirect, abort, send_from_directory
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_bcrypt import Bcrypt
 import os
 import argparse
-from urllib.parse import parse_qs
-from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, unquote
+from datetime import datetime, timezone
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
@@ -727,6 +728,39 @@ class Player(db.Model):
 	def as_dict(self):
 		return {c.name: getattr(self, c.name) for c in self.__table__.columns}
 
+class AuthToken(db.Model):
+	token_hash = db.Column(db.String(64), primary_key=True)
+	username = db.Column(db.String(80), nullable=False, index=True)
+
+#One-time code for signing in to an existing account on another device
+class TransferCode(db.Model):
+	code_hash = db.Column(db.String(64), primary_key=True)
+	username = db.Column(db.String(80), nullable=False, unique=True)
+	expires = db.Column(db.Integer, nullable=False)
+
+def RequestToken():
+	header = request.headers.get("Authorization", "")
+	return header[len("Bearer "):].strip() if header.startswith("Bearer ") else ""
+
+def HashToken(token):
+	return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+@app.before_request
+def CheckPlayerToken():
+	if not request.path.startswith(("/analytics/", "/multiplayer/", "/persist/")):
+		return
+	claimed = {request.headers.get("Player-Id"), (request.view_args or {}).get("player_id")}
+	if request.method == 'POST':
+		claimed.update(parse_qs(request.get_data().decode('utf-8', 'replace')).get("player_id", []))
+	claimed.discard(None)
+	if not claimed:
+		return
+	auth = db.session.get(AuthToken, HashToken(RequestToken()))
+	if auth is not None:
+		claimed.discard(auth.username)
+	if AuthToken.query.filter(AuthToken.username.in_(claimed)).first() is not None:
+		abort(401)
+
 @app.route("/")
 def Index():
 	return "200 App server running"
@@ -763,7 +797,7 @@ def PersistMessagesGet(message):
 def Time():
 	data = {
 		"data": {
-			"server_time": f"{datetime.utcnow().strftime('%a, %d %b %Y %H:%M:%S GMT')}",
+			"server_time": f"{datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')}",
 		}
 	}
 	return jsonify(data)
@@ -777,37 +811,83 @@ def AccountPreAuth():
 	}
 	return jsonify(data)
 
-@app.route("/account/gcAuth/", methods=['POST'])
-def AccountGCAuth():
-	clientData = parse_qs(request.get_data().decode('utf-8'))
-	clientData = {k: v[0] if len(v) == 1 else v for k, v in clientData.items()}
- 
-	if InvalidUsername(clientData["player_id"]):
-		return make_response("Invalid Username!", 400)
+@app.route("/account/guest/", methods=['POST'])
+def AccountGuest():
+	token = RequestToken()
+	if len(token) < 32:
+		return make_response("Missing token!", 400)
 
-	if IsUserBanned(clientData["player_id"], IPFromRequest(request)):
+	ip = IPFromRequest(request)
+	auth = db.session.get(AuthToken, HashToken(token))
+	username = auth.username if auth else request.form.get("player_id", "")
+	if IsUserBanned(username, ip):
 		return make_response("User is banned!", 400)
- 
-	#Create user if it doesn't exist
-	db_user = Player.query.filter_by(username=clientData["player_id"]).first()
- 
-	isplayernew = False
- 
-	if db_user is None:
-		db_user = Player(username=clientData["player_id"])
-		db.session.add(db_user)
-		db.session.commit()
-		isplayernew = True
-		PlayerLog(ip=IPFromRequest(request), player=clientData["player_id"], message="Created new player")
-     
 
-	data = {
+	db_user = db.session.get(Player, username)
+	isplayernew = db_user is None
+	if isplayernew:
+		if auth is None:
+			username = str(uuid.uuid4())
+		db.session.add(Player(username=username))
+	elif auth is None:
+		#The id alone is public, so the device name saves are already checked against has to match too
+		wrongdevice = db_user.devicename and unquote(db_user.devicename) != request.form.get("device_name")
+		if wrongdevice or AuthToken.query.filter_by(username=username).first() is not None:
+			PlayerLog(ip=ip, player=username, message="Refused to link player to a new token")
+			return make_response("Account belongs to another device!", 403)
+
+	if auth is None:
+		db.session.add(AuthToken(token_hash=HashToken(token), username=username))
+	db.session.commit()
+	if auth is None:
+		PlayerLog(ip=ip, player=username, message="Created new guest player" if isplayernew else "Linked existing player to a token")
+
+	return jsonify({
 		"data": {
-			"user_id": clientData["player_id"],
+			"user_id": username,
 			"is_new": isplayernew
 		}
-	}
-	return data
+	})
+
+TRANSFER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" #no 0/O or 1/I
+TRANSFER_CODE_MINUTES = 15
+
+#Old device: get a code to type into the new device
+@app.route("/account/transfer_code/", methods=['POST'])
+def AccountTransferCode():
+	auth = db.session.get(AuthToken, HashToken(RequestToken()))
+	if auth is None:
+		abort(401)
+	code = "".join(secrets.choice(TRANSFER_CODE_ALPHABET) for _ in range(8))
+	TransferCode.query.filter_by(username=auth.username).delete()
+	db.session.add(TransferCode(code_hash=HashToken(code), username=auth.username, expires=int(time.time()) + TRANSFER_CODE_MINUTES * 60))
+	db.session.commit()
+	return jsonify({"success": True, "code": f"{code[:4]}-{code[4:]}"})
+
+#New device: point its token at the account the code belongs to. Each code works once.
+@app.route("/account/redeem/", methods=['POST'])
+def AccountRedeem():
+	auth = db.session.get(AuthToken, HashToken(RequestToken()))
+	if auth is None:
+		abort(401)
+	code = "".join(c for c in request.form.get("code", "").upper() if c in TRANSFER_CODE_ALPHABET)
+	row = db.session.get(TransferCode, HashToken(code))
+	username = row.username if row else None
+	#the delete decides, so two devices sending the same code at once can't both use it
+	if TransferCode.query.filter(TransferCode.code_hash == HashToken(code), TransferCode.expires > time.time()).delete() == 0:
+		db.session.commit()
+		PlayerLog(ip=IPFromRequest(request), player=auth.username, message="Entered a bad transfer code")
+		return jsonify({"success": False})
+
+	oldusername = auth.username
+	auth.username = username
+	db.session.flush()
+	if AuthToken.query.filter_by(username=oldusername).first() is None:
+		#Nobody holds this token: it keeps the account left behind from counting as a claimable pre-token one
+		db.session.add(AuthToken(token_hash=HashToken(secrets.token_urlsafe(32)), username=oldusername))
+	db.session.commit()
+	PlayerLog(ip=IPFromRequest(request), player=username, message="Transferred to a new device, which left " + oldusername)
+	return jsonify({"success": True})
 
 @app.route("/persist/getcc/")
 def GetCountryCode():
@@ -993,7 +1073,8 @@ def PersistGame():
 		devicename = request.headers["X-Nick-Description"]
 
 		#check if player's devicename is empty, if so, set it to X-Nick-Description
-		if DeviceNameUser.devicename is None or DeviceNameUser.devicename == b"":
+		#players with a token have already proven who they are, and can move to another device
+		if DeviceNameUser.devicename is None or DeviceNameUser.devicename == b"" or AuthToken.query.filter_by(username=username).first() is not None:
 			DeviceNameUser.devicename = devicename
 			db.session.commit()
 
