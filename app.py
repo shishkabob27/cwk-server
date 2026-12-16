@@ -823,6 +823,17 @@ def SentByPlayer(username):
 def NewLeaderLevel(player, level):
 	return int(level) if SentByPlayer(player.username) else max(int(level), player.leader_level or 0)
 
+def CheckLeaderLevel(player, level):
+	#if this is a fresh account and user is attempting to set leader level to a high number, ban user
+	if player.leader_level is None and int(level) > 5:
+		DiscordWebhookMessage(f"{player.username} attempted to set leader level to a {level} on a fresh account! IP: " + IPFromRequest(request))
+	elif player.leader_level is not None and int(level) > int(player.leader_level) + 10: #if leader level goes up by more than 10, ban user
+		DiscordWebhookMessage(f"{player.username} attempted to set leader level to {level} when it was set to {player.leader_level}! IP: " + IPFromRequest(request))
+	else:
+		return
+	if SentByPlayer(player.username):
+		SystemBan(player.username)
+
 @app.before_request
 def CheckPlayerToken():
 	#browsers ask permission with a token-less OPTIONS first, which Flask answers without running the route
@@ -1007,6 +1018,7 @@ def MultiplayerNewPlayer():
 	if db_user is None:
 		return make_response("No player found!", 404)
 
+	CheckLeaderLevel(db_user, clientData["leader_level"])
 	db_user.multiplayer_name = clientData["name"]
 	db_user.icon = clientData["icon"]
 	db_user.deck_rank = clientData["deck_rank"]
@@ -1048,16 +1060,7 @@ def MultiplayerUpdateDeckName():
 	db_user.helper_creature = clientData["helper_creature"]
 	db_user.leader = clientData["leader"]
  
-	#if this is a fresh account and user is attempting to set leader level to a high number, ban user
-	if db_user.leader_level is None and int(clientData["leader_level"]) > 5:
-		DiscordWebhookMessage(f"{clientData['player_id']} attempted to set leader level to a {clientData['leader_level']} on a fresh account! IP: " + IPFromRequest(request))
-		if SentByPlayer(clientData["player_id"]):
-			SystemBan(clientData["player_id"])
-	elif db_user.leader_level is not None and int(clientData["leader_level"]) > int(db_user.leader_level) + 10: #Make sure leader level is incremented by more than 10, if not, ban user
-		DiscordWebhookMessage(f"{clientData['player_id']} attempted to set leader level to {clientData['leader_level']} when it was set to {db_user.leader_level}! IP: " + IPFromRequest(request))
-		if SentByPlayer(clientData["player_id"]):
-			SystemBan(clientData["player_id"])
- 
+	CheckLeaderLevel(db_user, clientData["leader_level"])
 	db_user.leader_level = NewLeaderLevel(db_user, clientData["leader_level"])
 	db_user.allyboxspace = clientData["allyboxspace"]
  
