@@ -115,7 +115,7 @@ def DiscordWebhookMessage(message):
 def SendWebhook(message):
 	try:
 		with open("discordwebhookurl", "r") as f:
-			url = f.read()
+			url = f.read().strip()
 		webhook = discord_webhook.DiscordWebhook(url=url, content=message, timeout=5)
 		webhook.execute()
 	except Exception:
