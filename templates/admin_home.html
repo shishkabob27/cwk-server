@@ -32,7 +32,7 @@
 			if (cells.length > 1) {
 				var cell = cells[1];
 				var text = cell.textContent;
-				var uuid = text.match(/[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{12}/i);
+				var uuid = text.match(/[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{12}|\b[0-9]{3}-[0-9]{3}\b/i);
 				if (uuid) {
 					var link = '<a href="/admin/players/' + uuid[0] + '">' + uuid[0] + '</a>';
 					cell.innerHTML = text.replace(uuid[0], link);

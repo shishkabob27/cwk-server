@@ -14,7 +14,6 @@ import subprocess
 import schedule
 import threading
 import time
-import uuid
 from flask import Flask, Request, render_template, make_response, jsonify, request, redirect, abort, send_from_directory
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_bcrypt import Bcrypt
@@ -392,6 +391,8 @@ def AdminPlayerGame(player):
  
 	try:
 		game = DecryptGameData(player["game"])
+		if game is not None:
+			game = json.dumps(game, ensure_ascii=False)
 	except Exception: #save is most likely not encrypted
 		game = player["game"]
 
@@ -413,15 +414,25 @@ def AdminPlayerGameEdit(player):
 		return make_response("No player found!", 404)
 
 	#get game from post
-	game = request.form['player_game']
-	print(game)
+	try:
+		game = json.loads(request.form['player_game'])
+	except ValueError as e:
+		return make_response("Save not changed, invalid JSON: " + str(e), 400)
+	if not isinstance(game, dict):
+		return make_response("Save not changed, it has to be a JSON object", 400)
+
 	#update game
-	player.game = game
+	player.game = EncryptGameData(player.username, game)
 	db.session.commit()
  
 	Log("admin", current_user.username + " edited game data for player: " + player.username)
  
 	return redirect("/admin/players/" + player.username)
+
+#Same format the game uploads, so both DecryptGameData and the game can read it
+def EncryptGameData(username, game):
+	data = json.dumps(game, ensure_ascii=False, separators=(',', ':')).encode("utf-8")
+	return f"username={username}&data=".encode("utf-8") + base64.b64encode(gzip.compress(data))
 
 def DecryptGameData(game:str):
 	if game is None or game == b"" or game == b" ":
@@ -747,7 +758,8 @@ def HashToken(token):
 
 @app.before_request
 def CheckPlayerToken():
-	if not request.path.startswith(("/analytics/", "/multiplayer/", "/persist/")):
+	#browsers ask permission with a token-less OPTIONS first, which Flask answers without running the route
+	if request.method == 'OPTIONS' or not request.path.startswith(("/analytics/", "/multiplayer/", "/persist/")):
 		return
 	claimed = {request.headers.get("Player-Id"), (request.view_args or {}).get("player_id")}
 	if request.method == 'POST':
@@ -760,6 +772,17 @@ def CheckPlayerToken():
 		claimed.discard(auth.username)
 	if AuthToken.query.filter(AuthToken.username.in_(claimed)).first() is not None:
 		abort(401)
+
+#Lets the web build call the server from another domain. Cookies aren't allowed, so admin logins stay out of reach.
+@app.after_request
+def AllowWebBuild(response):
+	if not request.path.startswith("/admin"):
+		response.headers["Access-Control-Allow-Origin"] = "*"
+		response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE"
+		response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, If-Match, If-None-Match, Age, Version, Platform, Player-Id, X-Nick-Description, Event-Type, Event-Action, Match-Id"
+		response.headers["Access-Control-Expose-Headers"] = "Date, ETag, Age"
+		response.headers["Access-Control-Max-Age"] = "7200"
+	return response
 
 @app.route("/")
 def Index():
@@ -811,6 +834,13 @@ def AccountPreAuth():
 	}
 	return jsonify(data)
 
+def NewPlayerId():
+	while True:
+		digits = "".join(secrets.choice(string.digits) for _ in range(6))
+		player_id = f"{digits[:3]}-{digits[3:]}"
+		if db.session.get(Player, player_id) is None:
+			return player_id
+
 @app.route("/account/guest/", methods=['POST'])
 def AccountGuest():
 	token = RequestToken()
@@ -827,7 +857,7 @@ def AccountGuest():
 	isplayernew = db_user is None
 	if isplayernew:
 		if auth is None:
-			username = str(uuid.uuid4())
+			username = NewPlayerId()
 		db.session.add(Player(username=username))
 	elif auth is None:
 		#The id alone is public, so the device name saves are already checked against has to match too
@@ -1048,7 +1078,8 @@ def PersistGame():
 	if request.headers.get("Age") is None:
 		DiscordWebhookMessage(username +" attempted to access game without Age header. IP: " + IPFromRequest(request))
 		abort(404)
-	if request.headers.get("User-Agent") != "Innertube Explorer v0.1":
+	#browsers don't let the web build change its User-Agent
+	if request.headers.get("User-Agent") != "Innertube Explorer v0.1" and request.headers.get("Platform") != "WebGLPlayer":
 		DiscordWebhookMessage(username +" attempted to access game without User-Agent header. IP: " + IPFromRequest(request))
 		abort(404)
 	if request.headers.get("Platform") is None:
