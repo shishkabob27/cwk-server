@@ -393,7 +393,7 @@ def AdminPlayer(player):
 		game = None   
  
 	if game is None:
-		return render_template('admin_player.html', player=player) 
+		return render_template('admin_player.html', player=player, is_banned=IsUserBanned(player["username"])) 
 
 	battle_history = game["BattleHistory"]
 	battle_history.sort(key=lambda x: x["recordTime"])
