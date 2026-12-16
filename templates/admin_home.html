@@ -34,8 +34,10 @@
 				var text = cell.textContent;
 				var uuid = text.match(/[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{12}|\b[0-9]{3}-[0-9]{3}\b/i);
 				if (uuid) {
-					var link = '<a href="/admin/players/' + uuid[0] + '">' + uuid[0] + '</a>';
-					cell.innerHTML = text.replace(uuid[0], link);
+					var link = document.createElement('a');
+					link.href = '/admin/players/' + uuid[0];
+					link.textContent = uuid[0];
+					cell.replaceChildren(text.slice(0, uuid.index), link, text.slice(uuid.index + uuid[0].length));
 				}
 			}
 		}

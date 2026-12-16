@@ -1,4 +1,5 @@
 import hmac
+import ipaddress
 import hashlib
 import base64
 import gzip
@@ -22,7 +23,7 @@ import os
 import argparse
 from contextlib import closing
 from urllib.parse import parse_qs, unquote
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy import text
@@ -174,9 +175,8 @@ def AdminPage():
 		ip = IPFromRequest(request)
 		if TooManyLogins(ip):
 			return make_response("Too many attempts, try again later!", 429)
-		username = request.form['username']
+		username = request.form['username'].strip()
 		password = request.form['password']
-		username = re.sub(r'[^a-zA-Z0-9]', '', username)
 		db_user = Admin.query.filter_by(username=username).first()
 		if db_user is None:
 			return make_response("Invalid Username or Password!", 400)
@@ -311,8 +311,10 @@ def AdminCreateAdmin():
 	if request.method == 'GET':
 		return render_template('admin_createadmin.html')
 	if request.method == 'POST':
-		username = request.form['username']
+		username = request.form['username'].strip()
 		rank = request.form['rank']
+		if username == "" or db.session.get(Admin, username) is not None:
+			return make_response("That username is empty or already taken!", 400)
   
 		#create random password
 		password = secrets.token_urlsafe(24)
@@ -498,6 +500,9 @@ def AdminPlayerAction(player, action):
 	if not isAdmin(current_user):
 		return abort(404)
 
+	if action == "ban" and db.session.get(Player, player) is None:
+		return make_response("No player found!", 404)
+
 	Log("admin", current_user.username + " performed " + action + " on " + player)
 		
 	if action == "ban":
@@ -534,8 +539,7 @@ def AdminIPBan(ip):
 
 	Log("admin", current_user.username + " performed unban on " + ip)
 	
-	player_check = Bans.query.filter_by(username=ip).first()
-	db.session.delete(player_check)
+	Bans.query.filter_by(username=ip).delete()
 	db.session.commit()
  
 	DiscordWebhookMessage(current_user.username + " performed unban on IP: " + ip)
@@ -547,13 +551,20 @@ def AdminIPBanAction():
 	if not isAdmin(current_user):
 		return abort(404)
 
-	Log("admin", current_user.username + " performed ban on " + request.form['ip'])
+	try:
+		ip = str(ipaddress.ip_address(request.form['ip'].strip()))
+	except ValueError:
+		return make_response("Invalid IP!", 400)
+	if IsUserBanned(ip):
+		return redirect("/admin/bannedips")
+
+	Log("admin", current_user.username + " performed ban on " + ip)
 	
-	newban = Bans(username=request.form['ip'], bantype="ip", author=current_user.username, time=int(time.time()))
+	newban = Bans(username=ip, bantype="ip", author=current_user.username, time=int(time.time()))
 	db.session.add(newban)
 	db.session.commit()
  
-	DiscordWebhookMessage(current_user.username + " performed ban on IP: " + request.form['ip'])
+	DiscordWebhookMessage(current_user.username + " performed ban on IP: " + ip)
 	return redirect("/admin/bannedips")
   
 
@@ -568,9 +579,9 @@ def AdminBannedPlayers():
 	
 	#get player name
 	for ban in bans:
-		ban["multiplayer_name"] = Player.query.filter_by(username=ban["username"]).first().multiplayer_name
-		if ban["multiplayer_name"] is None:
-			ban["multiplayer_name"] = GetNameFromSave(Player.query.filter_by(username=ban["username"]).first().game)
+		player = db.session.get(Player, ban["username"]) #older bans can be for ids that never existed
+		if player is not None:
+			ban["multiplayer_name"] = player.multiplayer_name or GetNameFromSave(player.game)
 		if ban["time"] is not None:
 			ban["time"] = datetime.fromtimestamp(ban["time"], tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
  
@@ -658,12 +669,10 @@ def AdminLogsDeleteOlderThan(days):
 	if not isAdmin(current_user):
 		return abort(404)
 
-	#convert days to seconds
 	days = int(days)
-	seconds = days * 86400
 
 	#delete logs older than x days
-	db.session.query(Logs).filter(Logs.time < int(time.time()) - seconds).delete()
+	db.session.query(Logs).filter(Logs.date < (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")).delete()
 	db.session.commit()
  
 	Log("admin", current_user.username + " deleted logs older than " + str(days) + " days")
