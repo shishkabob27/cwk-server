@@ -21,6 +21,7 @@ from flask_login import LoginManager, UserMixin, login_user, login_required, log
 from flask_bcrypt import Bcrypt
 import os
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from urllib.parse import parse_qs, unquote
 from datetime import datetime, timedelta, timezone
@@ -91,6 +92,9 @@ class AdminActivity(db.Model):
     time = db.Column(db.Integer, nullable=False, default=int(time.time()))
     message = db.Column(db.String(8192), nullable=True)
 
+webhook_sender = ThreadPoolExecutor(max_workers=1)
+webhook_slots = threading.BoundedSemaphore(20)
+
 def DiscordWebhookMessage(message):
     
 	newActivity = AdminActivity(
@@ -103,15 +107,21 @@ def DiscordWebhookMessage(message):
 	#check if the file exists
 	if not os.path.exists("discordwebhookurl"):
 		return
-	else:
+	if not webhook_slots.acquire(blocking=False):
+		Log("admin", "Too many webhook messages waiting, not sent: " + message)
+		return
+	webhook_sender.submit(SendWebhook, message)
+
+def SendWebhook(message):
+	try:
 		with open("discordwebhookurl", "r") as f:
 			url = f.read()
-	try:
-		webhook = discord_webhook.DiscordWebhook(url=url, content=message)
+		webhook = discord_webhook.DiscordWebhook(url=url, content=message, timeout=5)
 		webhook.execute()
-	except:
+	except Exception:
 		Log("admin", "Failed to send webhook message: " + message)
-		pass
+	finally:
+		webhook_slots.release()
  
 class Admin(UserMixin, db.Model):
 	username: Mapped[str] = mapped_column(db.String(80), primary_key=True, unique=True, nullable=False)
