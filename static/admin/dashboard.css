@@ -1,49 +1,61 @@
+body {
+	min-height: 100vh;
+	display: flex;
+	flex-direction: column;
+}
+
+.container-fluid {
+	padding: 0;
+	margin: 0;
+	flex: 1 0 auto;
+	display: flex;
+	flex-direction: column;
+}
+
+.container-fluid > .row {
+	flex: 1 0 auto;
+	margin-left: 0;
+	margin-right: 0;
+}
+
 .bi {
 	display: inline-block;
 	width: 1rem;
 	height: 1rem;
   }
-  
-  /*
-   * Sidebar
-   */
-  
-  @media (min-width: 768px) {
+
+@media (min-width: 768px) {
 	.sidebar .offcanvas-lg {
-	  position: -webkit-sticky;
-	  position: sticky;
-	  top: 48px;
+		position: -webkit-sticky;
+		position: sticky;
+		top: 48px;
 	}
 	.navbar-search {
-	  display: block;
+		display: block;
 	}
-  }
-  
-  .sidebar .nav-link {
+}
+
+.sidebar .nav-link {
 	font-size: .875rem;
 	font-weight: 500;
-  }
-  
-  .sidebar .nav-link.active {
+}
+
+.sidebar .nav-link.active {
 	color: #2470dc;
-  }
-  
-  .sidebar-heading {
+}
+
+.sidebar-heading {
 	font-size: .75rem;
-  }
-  
-  /*
-   * Navbar
-   */
-  
-  .navbar-brand {
+}
+
+
+.navbar-brand {
 	padding-top: .75rem;
 	padding-bottom: .75rem;
 	background-color: rgba(0, 0, 0, .25);
 	box-shadow: inset -1px 0 0 rgba(0, 0, 0, .25);
-  }
-  
-  .navbar .form-control {
+}
+
+.navbar .form-control {
 	padding: .75rem 1rem;
-  }
-  
+}
