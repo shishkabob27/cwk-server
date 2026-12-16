@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote
 from datetime import datetime, timezone
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import func
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -42,6 +43,7 @@ TRUSTED_PROXIES = int(os.environ.get("TRUSTED_PROXIES", 1))
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUSTED_PROXIES, x_proto=TRUSTED_PROXIES)
 
 app.config.update(
+	MAX_CONTENT_LENGTH=1024 * 1024,
 	SESSION_COOKIE_NAME="admin_session",
 	SESSION_COOKIE_SAMESITE="Strict",
 	SESSION_COOKIE_SECURE=not args.debug,
@@ -214,22 +216,17 @@ def AdminVersions():
 		return abort(404)
 
 	if request.method == 'GET':
-		
-		return render_template('admin_versions.html' , pc_version=open("data/persist/version.txt", "r").read(), android_version=open("data/persist/android_version.txt", "r").read())
+		return render_template('admin_versions.html' , pc_version=open("data/persist/version.txt", "r").read())
 	elif request.method == 'POST':
 		form = request.form
 		form = {k: v[0] if len(v) == 1 else v for k, v in form.items()}
   
 		if "pc_version" not in form or form["pc_version"] == "":
 			return make_response("Invalid PC version!", 400)
-		if "android_version" not in form or form["android_version"] == "":
-			return make_response("Invalid Android version!", 400)
 
 		#update version.txt
 		with open("data/persist/version.txt", "w") as f:
 			f.write(form["pc_version"])
-		with open("data/persist/android_version.txt", "w") as f:
-			f.write(form["android_version"])
   
 		return redirect("/admin/versions")
 
@@ -472,6 +469,8 @@ def EncryptGameData(username, game):
 	data = json.dumps(game, ensure_ascii=False, separators=(',', ':')).encode("utf-8")
 	return f"username={username}&data=".encode("utf-8") + base64.b64encode(gzip.compress(data))
 
+MAX_UNPACKED_SAVE = 16 * 1024 * 1024
+
 def DecryptGameData(game:str):
 	if game is None or game == b"" or game == b" ":
 		return None
@@ -483,7 +482,7 @@ def DecryptGameData(game:str):
 	array = base64.b64decode(encoded_data)
 	try:
 		with gzip.GzipFile(fileobj=BytesIO(array), mode='rb') as gz:
-			decoded_data = gz.read().decode("utf-8")
+			decoded_data = gz.read(MAX_UNPACKED_SAVE).decode("utf-8")
 	except Exception:
 		Log("admin", "Failed to decrypt game data")
 		return None
@@ -616,6 +615,8 @@ def AdminLogout():
 	logout_user()
 	return redirect("/admin")
 
+BACKUPS_KEPT = 42 #7 days of scheduled ones
+
 def Backup():
 	#get date and time
 	now = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -633,6 +634,11 @@ def Backup():
  
 	#delete folder
 	shutil.rmtree("backup/" + now)
+ 
+	#delete the oldest, only files with a name this function makes
+	backups = sorted(f for f in os.listdir("backup") if re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.zip", f))
+	for old in backups[:-BACKUPS_KEPT]:
+		os.remove("backup/" + old)
 	
 	Log("admin", "Backed up")
 	
@@ -1189,6 +1195,9 @@ def PersistGame():
 		return make_response("OK", 200)
 
 
+def LockDatabase():
+	db.session.execute(text("BEGIN IMMEDIATE"))
+
 def UpdateLastOnline(player_id):
 	user = Player.query.filter_by(username=player_id).first()
 	if user is None:
@@ -1333,6 +1342,7 @@ def PersistFriendsRequestWithMyInfo():
 	clientData = {k: v[0] if len(v) == 1 else v for k, v in clientData.items()}
  
 	UpdateLastOnline(clientData["player_id"])
+	LockDatabase()
 	
 	try:
 		invite_user = Player.query.filter_by(username=clientData["invite_id"].replace("_", "-")).first()
@@ -1365,7 +1375,7 @@ def PersistFriendsRequestWithMyInfo():
 		})
  
 	#check if player already sent a request
-	if clientData["player_id"] not in invite_user.friend_requests:
+	if clientData["player_id"] not in inviteuserfr:
 		inviteuserfr.append(clientData["player_id"])
 		invite_user.friend_requests = json.dumps(inviteuserfr)
 		db.session.commit()
@@ -1425,6 +1435,7 @@ def PersistFriendsDenyRequest(player_id, invite_id):
 		return make_response("No player found!", 400)
 
 	UpdateLastOnline(player_id)	
+	LockDatabase()
  
 	#remove friend request
 	player_requests = json.loads(db_user.friend_requests)
@@ -1442,6 +1453,7 @@ def PersistFriendsConfirmRequestWithMyInfo():
 	clientData = {k: v[0] if len(v) == 1 else v for k, v in clientData.items()}
  
 	UpdateLastOnline(clientData["player_id"])
+	LockDatabase()
  
 	db_user = Player.query.filter_by(username=clientData["player_id"]).first()
 	if db_user is None:
@@ -1491,6 +1503,7 @@ def PersistFriendsConfirmRequestWithMyInfo():
  
 @app.route("/persist/friends_remove/<string:player_id>/<string:invite_id>", methods=['GET'])
 def PersistFriendsRemove(player_id, invite_id):
+	LockDatabase()
 	db_user = Player.query.filter_by(username=player_id).first()
 	if db_user is None:
 		return make_response("No player found!", 400)
@@ -1569,11 +1582,23 @@ def AnalyticsPVPMatch():
  
 	return make_response("OK", 200)
 
+LEADERBOARD_SECONDS = 5 * 60
+leaderboard_cache = (0, None) #when it was made, entries.
+
 @app.route("/dw_leaderboard/fetchentries/", methods=['POST'])
 def LeaderboardFetchEntries():
-	clientData = parse_qs(request.get_data().decode('utf-8'))
-	clientData = {k: v[0] if len(v) == 1 else v for k, v in clientData.items()}
- 
+	global leaderboard_cache
+	made, leaderboard = leaderboard_cache
+	if leaderboard is None or time.time() - made > LEADERBOARD_SECONDS:
+		leaderboard = MakeLeaderboard()
+		leaderboard_cache = (time.time(), leaderboard)
+
+	return jsonify({
+		"success": True,
+		"data" : f"{json.dumps(leaderboard)}"
+	})
+
+def MakeLeaderboard():
 	#go through each players save and sort by ammount of wins
 	allplayers = Player.query.all()
  
@@ -1611,10 +1636,7 @@ def LeaderboardFetchEntries():
 	for i in range(len(leaderboard)):
 		leaderboard[i]["ranking"] = int(i+1)
  
-	return jsonify({
-		"success": True,
-		"data" : f"{json.dumps(leaderboard)}"
-	})
+	return leaderboard
  
 def GetPlayerWins(player_id):
 	db_user = Player.query.filter_by(username=player_id).first()
